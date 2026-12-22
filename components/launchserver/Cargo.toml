@@ -1,0 +1,25 @@
+[package]
+name = "launchserver"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Abstraction LaunchServer"
+
+[dependencies]
+abstraction-config.workspace = true
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+clap = { version = "4.5", features = ["derive"] }
+serde.workspace = true
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tungstenite = "0.29"
