@@ -1,29 +1,9 @@
 #!/bin/sh
 set -eu
-. "$(dirname "$0")/terminal.sh"
-
-apt_install() {
-    if [ "$(id -u)" -eq 0 ]; then
-        DEBIAN_FRONTEND=noninteractive apt-get "$@"
-    elif command -v sudo >/dev/null 2>&1; then
-        sudo env DEBIAN_FRONTEND=noninteractive apt-get "$@"
-    else
-        echo 'Installing build packages requires root or sudo.' >&2
-        exit 1
-    fi
-}
-
-set --
-for package in build-essential ca-certificates curl; do
-    if [ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || :)" != 'install ok installed' ]; then
-        set -- "$@" "$package"
-    fi
-done
-if [ "$#" -gt 0 ]; then
-    print_step "Installing build packages: $*"
-    apt_install update
-    apt_install install -y --no-install-recommends "$@"
-fi
+scripts=$(dirname "$0")
+. "$scripts/terminal.sh"
+. "$scripts/installer.sh"
+ensure_dependencies build-essential curl
 
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 if ! command -v rustup >/dev/null 2>&1; then

@@ -8,18 +8,24 @@ description = "Abstraction LaunchServer"
 [dependencies]
 abstraction-config.workspace = true
 anyhow = "1"
+bcrypt = "0.17"
+rand = "0.9"
+tokio-postgres = "0.7"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 clap = { version = "4.5", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+sha2 = "0.10"
+tempfile.workspace = true
+toml.workspace = true
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["termios"] }
+rustix = { version = "1", features = ["fs", "termios"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 tungstenite = "0.29"

@@ -68,20 +68,30 @@ fn health(addr: SocketAddr) -> Option<Value> {
 }
 
 fn health_with_headers(addr: SocketAddr, headers: &str) -> Option<Value> {
+    let (_, body) = get(addr, "/health", headers, 200)?;
+    Some(serde_json::from_slice(&body).unwrap())
+}
+
+fn get(addr: SocketAddr, path: &str, headers: &str, status: u16) -> Option<(String, Vec<u8>)> {
     let timeout = Duration::from_secs(1);
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     stream.set_read_timeout(Some(timeout)).unwrap();
     stream.set_write_timeout(Some(timeout)).unwrap();
     write!(
         stream,
-        "GET /health HTTP/1.1\r\n{headers}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\n{headers}\r\nConnection: close\r\n\r\n"
     )
     .ok()?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
-    let (headers, body) = response.split_once("\r\n\r\n")?;
-    assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
-    Some(serde_json::from_str(body).unwrap())
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).ok()?;
+    let end = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let body = response.split_off(end + 4);
+    let headers = String::from_utf8(response).unwrap();
+    assert!(
+        headers.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{path}: {headers}"
+    );
+    Some((headers, body))
 }
 
 fn expected_startup(addr: SocketAddr, endpoints: &str) -> String {
@@ -99,6 +109,37 @@ fn init(dir: &Path, addr: SocketAddr) -> String {
     let config = defaults.replace("18472", &addr.port().to_string());
     fs::write(path, &config).unwrap();
     config
+}
+
+#[test]
+fn failed_build_keeps_unpublished_runtime_private() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    init(dir, addr);
+    drop(listener);
+    fs::write(dir.join("runtime/index.html"), "private draft").unwrap();
+    let mut server = Server::start(dir, &[]);
+    server.until("HTTP startup", |_| health(addr).is_some());
+    let host = format!("Host: {addr}");
+    let initial = get(addr, "/app/", &host, 200).unwrap().1;
+    assert_ne!(initial, b"private draft");
+    server.send("build");
+    server.until("build rejection", |s| {
+        s.logs().contains("Build failed: set network.public_url")
+    });
+    assert_eq!(get(addr, "/app/", &host, 200).unwrap().1, initial);
+    for path in [
+        "/app/launcher.toml",
+        "/downloads/Abstraction.exe",
+        "/downloads/.revision",
+        "/app/LaunchServer.toml",
+    ] {
+        get(addr, path, &host, 404).unwrap();
+    }
+    server.send("stop");
+    server.expect_exit(true);
 }
 
 #[test]
@@ -243,6 +284,323 @@ fn public_endpoints_follow_config_only_and_reload_without_rebinding() {
     server.expect_exit(true);
 }
 
+const SURVIVAL_PROFILE: &str = r#"[profile]
+name = "Survival"
+description = "Классическое выживание"
+version = "1.21.1"
+loader = "fabric"
+
+[server]
+address = "play.example.com"
+port = 25565
+
+[java]
+version = 21
+min_ram = 1024
+max_ram = 4096
+"#;
+const ABC_HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+fn survival_files(dir: &Path) -> (PathBuf, PathBuf) {
+    let profile = dir.join("profiles/Survival.toml");
+    let file = dir.join("updates/Survival/mods/example.jar");
+    fs::write(&profile, SURVIVAL_PROFILE).unwrap();
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"abc").unwrap();
+    (profile, file)
+}
+
+fn assert_private_catalog(addr: SocketAddr) {
+    let host = format!("Host: {addr}");
+    assert_eq!(health(addr).unwrap()["project"], "Abstraction");
+    get(addr, "/app/", &host, 200).unwrap();
+    for path in [
+        "/api/v1/auth/me",
+        "/api/v1/profiles",
+        "/api/v1/profiles/Survival",
+        "/api/v1/profiles/Survival/manifest",
+        &format!("/api/v1/files/{ABC_HASH}"),
+    ] {
+        get(addr, path, &host, 401).unwrap();
+    }
+
+    let timeout = Duration::from_secs(2);
+    let stream = TcpStream::connect_timeout(&addr, timeout).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    match tungstenite::client(format!("ws://{addr}/ws"), stream) {
+        Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))) => {
+            assert_eq!(response.status().as_u16(), 401);
+        }
+        Err(error) => panic!("WebSocket handshake failed: {error}"),
+        Ok(_) => panic!("WebSocket accepted an anonymous connection"),
+    }
+}
+
+#[test]
+fn private_by_default_and_failed_auth_reload_keeps_catalog_protected() {
+    for with_auth in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("LaunchServer.toml");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let defaults = init(dir, addr);
+        survival_files(dir);
+        let database = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = database.local_addr().unwrap().port();
+        let configured = format!(
+            r#"{defaults}
+[auth]
+host = "127.0.0.1"
+port = {port}
+database = "accounts"
+user = "reader"
+password = "test_only_secret"
+table = "players"
+login_column = "username"
+password_column = "pass_hash"
+hash = "bcrypt"
+"#
+        );
+        if with_auth {
+            fs::write(&path, &configured).unwrap();
+        }
+        drop(listener);
+        let mut server = Server::start(dir, &[]);
+        server.until("HTTP startup", |_| health(addr).is_some());
+        assert_private_catalog(addr);
+
+        let mut rejected = vec![configured.replace("bcrypt", "invalid")];
+        if with_auth {
+            rejected.push(defaults.replace("[network]", "[network]\nallow_anonymous = true"));
+            rejected.push(defaults);
+        }
+        for (i, config) in rejected.into_iter().enumerate() {
+            fs::write(&path, config.replace("Abstraction", "Rejected")).unwrap();
+            server.send("reload");
+            server.until("reload result", |s| s.logs().matches("Reload ").count() > i);
+            let logs = server.logs();
+            assert_eq!(logs.matches("Reload failed").count(), i + 1, "{logs}");
+            assert!(!logs.contains("test_only_secret"));
+            assert_private_catalog(addr);
+        }
+        server.send("stop");
+        server.expect_exit(true);
+    }
+}
+
+#[test]
+fn profile_sync_publishes_consistent_file_snapshots() {
+    const PROFILE: &str = "/api/v1/profiles/Survival";
+    const MANIFEST: &str = "/api/v1/profiles/Survival/manifest";
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let defaults = init(dir, addr);
+    let config = defaults.replace("[network]", "[network]\nallow_anonymous = true");
+    fs::write(dir.join("LaunchServer.toml"), config).unwrap();
+    let (profile, file) = survival_files(dir);
+    drop(listener);
+    let mut server = Server::start(dir, &[]);
+    server.until("HTTP startup", |_| health(addr).is_some());
+
+    let request = |path: &str, status| get(addr, path, &format!("Host: {addr}"), status).unwrap();
+    let json = |path: &str| serde_json::from_slice::<Value>(&request(path, 200).1).unwrap();
+    let initial = json(PROFILE);
+    assert_eq!(initial["id"], "Survival");
+    assert_eq!(initial["profile"]["loader"], "fabric");
+    assert_eq!(initial["server"]["port"], 25565);
+    assert_eq!(initial["java"]["version"], 21);
+    assert_eq!(
+        json("/api/v1/profiles")["profiles"],
+        serde_json::json!([initial])
+    );
+    request("/api/v1/profiles/Missing", 404);
+    request("/api/v1/profiles/Missing/manifest", 404);
+
+    let manifest = json(MANIFEST);
+    let url = format!("/api/v1/files/{ABC_HASH}");
+    assert_eq!(manifest["id"], "Survival");
+    assert_eq!(manifest["files"].as_array().unwrap().len(), 1);
+    let entry = &manifest["files"][0];
+    assert_eq!(entry["path"], "mods/example.jar");
+    assert_eq!(entry["size"], 3);
+    assert_eq!(entry["sha256"], ABC_HASH);
+    assert_eq!(entry["url"], url);
+    let (headers, body) = request(&url, 200);
+    assert!(
+        headers
+            .lines()
+            .any(|h| h.eq_ignore_ascii_case("content-length: 3"))
+    );
+    assert_eq!(body, b"abc");
+
+    let updated = b"\x00\xff\x01\x02";
+    fs::write(&file, updated).unwrap();
+    assert_eq!(request(&url, 200).1, b"abc");
+    fs::write(&profile, "[profile").unwrap();
+    server.send("syncAll");
+    server.until("rejected sync", |s| s.logs().contains("Sync failed"));
+    assert_eq!(json(PROFILE), initial);
+    assert_eq!(json(MANIFEST), manifest);
+    assert_eq!(request(&url, 200).1, b"abc");
+
+    fs::write(&profile, SURVIVAL_PROFILE.replace("25565", "25566")).unwrap();
+    server.send("syncProfiles");
+    server.until("new profile", |_| json(PROFILE)["server"]["port"] == 25566);
+    assert_eq!(json(MANIFEST), manifest);
+    server.send("syncUpdates");
+    server.until("new manifest", |_| {
+        json(MANIFEST)["files"][0]["sha256"] != ABC_HASH
+    });
+    let next = json(MANIFEST);
+    let next_url = next["files"][0]["url"].as_str().unwrap();
+    assert_eq!(request(next_url, 200).1, updated);
+    request(&url, 404);
+
+    let mirrored = defaults.replace(
+        "[network]",
+        "[network]\nallow_anonymous = true\nmirror_url = 'https://mirror.example.org'",
+    );
+    fs::write(dir.join("LaunchServer.toml"), mirrored).unwrap();
+    server.send("reload");
+    server.until("mirror reload", |s| s.logs().contains("Reload complete"));
+    assert_eq!(
+        json(MANIFEST)["files"][0]["url"],
+        format!("https://mirror.example.org{next_url}")
+    );
+    server.send("stop");
+    server.expect_exit(true);
+}
+
+#[test]
+fn applyworkspace_publishes_neoforge_urls_and_keeps_private_files_local() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use tungstenite::Message;
+
+    const PROFILE: &str = r#"[profile]
+name = "NovaAera"
+version = "1.21.1"
+loader = "neoforge"
+loader_version = "21.1.268"
+
+[server]
+address = "localhost"
+port = 25565
+
+[java]
+version = 21
+min_ram = 1024
+max_ram = 4096
+"#;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = init(dir, addr).replace("[network]", "[network]\nallow_anonymous = true");
+    fs::write(dir.join("LaunchServer.toml"), config).unwrap();
+    drop(listener);
+    let mut server = Server::start(dir, &[]);
+    server.until("HTTP startup", |_| health(addr).is_some());
+
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let (mut client, _) = tungstenite::client(format!("ws://{addr}/ws"), stream).unwrap();
+    let mut profiles = || {
+        client
+            .send(Message::text(r#"{"type":"profiles"}"#))
+            .unwrap();
+        let response: Value =
+            serde_json::from_str(client.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(response["type"], "profiles");
+        response["data"]["profiles"].clone()
+    };
+    assert_eq!(profiles(), json!([]));
+
+    let profile = dir.join("profiles/NovaAera.toml");
+    fs::write(&profile, PROFILE).unwrap();
+    let pack = dir.join("updates/NovaAera");
+    let cache = pack.join(".minecraft");
+    let source = cache.join("manifest.json");
+    let downloads = [
+        ("versions/1.21.1/1.21.1.jar", "https://piston-data.mojang.com/v1/objects/fixture/client.jar"),
+        ("versions/1.21.1/1.21.1.json", "https://piston-meta.mojang.com/v1/packages/fixture/1.21.1.json"),
+        ("libraries/net/neoforged/neoforge/21.1.268/neoforge-21.1.268-installer.jar",
+         "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.268/neoforge-21.1.268-installer.jar"),
+    ].map(|(path, url)| {
+        let file = cache.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, path).unwrap();
+        let sha256 = format!("{:x}", Sha256::digest(path.as_bytes()));
+        json!({"path": path, "url": url, "size": path.len(), "sha256": sha256})
+    });
+    let game = json!({"minecraft": "1.21.1", "neoforge": "21.1.268", "files": downloads});
+    fs::write(&source, game.to_string()).unwrap();
+    fs::write(pack.join("options.txt"), b"local").unwrap();
+    server.send("applyworkspace");
+    server.until("workspace published", |s| {
+        s.logs().contains("Sync complete")
+    });
+    let published = profiles();
+    assert_eq!(published[0]["id"], "NovaAera");
+    assert_eq!(published[0]["profile"]["loader_version"], "21.1.268");
+
+    let request = |path: &str, status| get(addr, path, &format!("Host: {addr}"), status).unwrap();
+    let manifest = || {
+        let (_, bytes) = request("/api/v1/profiles/NovaAera/manifest", 200);
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let initial = manifest();
+    let files = initial["files"].as_array().unwrap();
+    assert_eq!(files.len(), downloads.len() + 1);
+    for row in &downloads {
+        assert!(files.contains(row));
+        request(
+            &format!("/api/v1/files/{}", row["sha256"].as_str().unwrap()),
+            404,
+        );
+    }
+    let local = files
+        .iter()
+        .find(|row| row["path"] == "options.txt")
+        .unwrap();
+    let local_url = local["url"].as_str().unwrap();
+    assert_eq!(request(local_url, 200).1, b"local");
+
+    let mut forged = game.clone();
+    forged["files"][0]["url"] = json!("https://piston-data.mojang.com.invalid/client.jar");
+    let mut duplicate = game;
+    duplicate["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(downloads[0].clone());
+    fs::write(profile, PROFILE.replace("25565", "25566")).unwrap();
+    fs::write(pack.join("options.txt"), b"changed").unwrap();
+    for (i, invalid) in [forged, duplicate].iter().enumerate() {
+        fs::write(&source, invalid.to_string()).unwrap();
+        server.send("applyworkspace");
+        server.until("invalid workspace rejected", |s| {
+            s.logs().matches("Sync failed").count() > i
+        });
+        assert_eq!(profiles(), published);
+        assert_eq!(manifest(), initial);
+        assert_eq!(request(local_url, 200).1, b"local");
+    }
+    client.close(None).unwrap();
+    server.send("stop");
+    server.expect_exit(true);
+}
+
 #[test]
 fn websocket_serves_live_status_and_closes_on_stop() {
     use tungstenite::{Message, client::IntoClientRequest, protocol::frame::coding::CloseCode};
@@ -252,7 +610,7 @@ fn websocket_serves_live_status_and_closes_on_stop() {
     let addr = listener.local_addr().unwrap();
     let config = init(temp.path(), addr).replace(
         "[network]",
-        "[network]\npublic_url = 'https://play.example.org:443'",
+        "[network]\nallow_anonymous = true\npublic_url = 'https://play.example.org:443'",
     );
     let path = temp.path().join("LaunchServer.toml");
     fs::write(&path, &config).unwrap();

@@ -1,0 +1,33 @@
+[package]
+name = "abstraction-launcher"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Abstraction Launcher"
+
+[[bin]]
+name = "Abstraction"
+path = "src/main.rs"
+
+[dependencies]
+abstraction-config.workspace = true
+anyhow = "1"
+md-5 = "0.10"
+serde.workspace = true
+serde_json = "1"
+sha2 = "0.10"
+tempfile.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+] }

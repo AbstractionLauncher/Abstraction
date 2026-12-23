@@ -1,12 +1,21 @@
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod auth;
 mod network;
-pub use network::{Endpoints, Network};
+mod profile;
+pub use auth::Auth;
+pub use network::{Endpoints, Network, normalize_origin};
+pub use profile::{
+    ClientProfile, GameServer, JavaSettings, Loader, ProfileError, ProfileInfo, parse_profile,
+    valid_profile_id,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +23,8 @@ pub struct Config {
     pub project: Project,
     pub network: Network,
     pub logging: Logging,
+    #[serde(skip_serializing)]
+    pub auth: Option<Auth>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +49,7 @@ impl Default for Config {
             logging: Logging {
                 level: "info".into(),
             },
+            auth: None,
         }
     }
 }
@@ -50,12 +62,8 @@ pub enum ConfigError {
         #[source]
         source: io::Error,
     },
-    #[error("invalid configuration in {path}: {source}")]
-    Parse {
-        path: PathBuf,
-        #[source]
-        source: toml::de::Error,
-    },
+    #[error("invalid configuration in {path} at line {line}: check TOML syntax and field types")]
+    Parse { path: PathBuf, line: usize },
     #[error("invalid configuration in {path}: {reason}")]
     Invalid { path: PathBuf, reason: &'static str },
     #[error("cannot serialize default configuration: {0}")]
@@ -67,9 +75,12 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
         path: path.into(),
         source,
     })?;
-    let mut config: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
-        path: path.into(),
-        source,
+    let mut config: Config = toml::from_str(&text).map_err(|error| {
+        let offset = error.span().map_or(0, |span| span.start);
+        ConfigError::Parse {
+            path: path.into(),
+            line: 1 + text.bytes().take(offset).filter(|&b| b == b'\n').count(),
+        }
     })?;
     let invalid = |reason| ConfigError::Invalid {
         path: path.into(),
@@ -81,6 +92,14 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
         ));
     }
     config.network.validate().map_err(invalid)?;
+    if let Some(auth) = &config.auth {
+        if config.network.allow_anonymous {
+            return Err(invalid(
+                "network.allow_anonymous cannot be true when [auth] is configured",
+            ));
+        }
+        auth.validate().map_err(invalid)?;
+    }
     if !matches!(
         config.logging.level.as_str(),
         "trace" | "debug" | "info" | "warn" | "error"
@@ -104,7 +123,11 @@ pub fn load_or_create(path: &Path) -> Result<Config, ConfigError> {
         path: path.into(),
         source,
     };
-    let mut file = match File::create_new(path) {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return load(path),
         Err(error) => return Err(io_error(error)),
@@ -137,11 +160,37 @@ level = "debug"
         assert_eq!(config.network.host, std::net::Ipv4Addr::LOCALHOST);
         assert_eq!(config.network.port, 18472);
         assert_eq!(config.network.public_url, None);
+        assert_eq!(config.network.mirror_url, None);
+        assert!(!config.network.allow_anonymous);
+        assert_eq!(config.auth, None);
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains('#'));
+        assert!(!text.contains("[auth]"));
+        assert!(!text.contains("allow_anonymous"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
         assert_eq!(config.project.name, "Abstraction");
         assert_eq!(config.logging.level, "info");
         assert_eq!(config, load(&path).unwrap());
+    }
+
+    #[test]
+    fn anonymous_access_requires_explicit_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("LaunchServer.toml");
+        fs::write(&path, CUSTOM).unwrap();
+        assert!(!load(&path).unwrap().network.allow_anonymous);
+
+        let text = CUSTOM.replace("[network]", "[network]\nallow_anonymous = true");
+        fs::write(&path, text).unwrap();
+        let config = load(&path).unwrap();
+        assert!(config.auth.is_none());
+        assert!(config.network.allow_anonymous);
+        fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(load(&path).unwrap(), config);
     }
 
     #[test]
@@ -160,17 +209,21 @@ level = "debug"
     }
 
     #[test]
-    fn normalizes_public_origin_without_changing_bind_address_or_file() {
+    fn normalizes_public_and_mirror_origins_without_changing_bind_address_or_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("LaunchServer.toml");
         let text = CUSTOM.replace(
             "[network]",
-            "[network]\npublic_url = 'HTTPS://Example.COM:8443/'",
+            "[network]\npublic_url = 'HTTPS://Example.COM:8443/'\nmirror_url = 'https://CDN.Example.com/'",
         );
         fs::write(&path, &text).unwrap();
         let network = load(&path).unwrap().network;
         assert_eq!(network.host, std::net::Ipv6Addr::LOCALHOST);
         assert_eq!(network.port, 23456);
+        assert_eq!(
+            network.mirror_url.as_deref(),
+            Some("https://cdn.example.com")
+        );
         let endpoints = network.endpoints();
         assert_eq!(endpoints.http, "https://example.com:8443");
         assert_eq!(endpoints.ws, "wss://example.com:8443/ws");
@@ -193,6 +246,10 @@ level = "debug"
             CUSTOM.replace(
                 "[network]",
                 "[network]\npublic_url = 'https://example.com/api'",
+            ),
+            CUSTOM.replace(
+                "[network]",
+                "[network]\nmirror_url = 'https://example.com/updates'",
             ),
             CUSTOM.replace("debug", "silent"),
             format!("extra = true\n{CUSTOM}"),

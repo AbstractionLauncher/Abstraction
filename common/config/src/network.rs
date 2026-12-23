@@ -9,6 +9,9 @@ pub struct Network {
     pub host: IpAddr,
     pub port: u16,
     pub public_url: Option<String>,
+    pub mirror_url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_anonymous: bool,
 }
 
 impl Default for Network {
@@ -17,6 +20,8 @@ impl Default for Network {
             host: Ipv4Addr::LOCALHOST.into(),
             port: 18472,
             public_url: None,
+            mirror_url: None,
+            allow_anonymous: false,
         }
     }
 }
@@ -37,6 +42,11 @@ impl Network {
                 "network.public_url must be an HTTP(S) origin like https://launcher.example.com",
             )?;
         }
+        if let Some(url) = &mut self.mirror_url {
+            *url = normalize_origin(url).ok_or(
+                "network.mirror_url must be an HTTP(S) origin like https://mirror.example.com",
+            )?;
+        }
         Ok(())
     }
 
@@ -54,7 +64,7 @@ impl Network {
     }
 }
 
-fn normalize_origin(url: &str) -> Option<String> {
+pub fn normalize_origin(url: &str) -> Option<String> {
     let url = url.to_ascii_lowercase();
     let (scheme, address) = url.split_once("://")?;
     if !matches!(scheme, "http" | "https") || address.contains('@') {
@@ -95,7 +105,7 @@ fn normalize_origin(url: &str) -> Option<String> {
     Some(format!("{scheme}://{name}:{port}"))
 }
 
-fn valid_hostname(host: &str) -> bool {
+pub(super) fn valid_hostname(host: &str) -> bool {
     let last = host.rsplit('.').next().unwrap_or_default();
     if last.bytes().all(|c| c.is_ascii_digit())
         || last
@@ -118,6 +128,33 @@ fn valid_hostname(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_does_not_override_server_endpoints() {
+        let mut network = Network {
+            mirror_url: Some("HTTP://[2001:db8::1]:8080/".into()),
+            ..Network::default()
+        };
+        network.validate().unwrap();
+        assert_eq!(
+            network.mirror_url.as_deref(),
+            Some("http://[2001:db8::1]:8080")
+        );
+        assert_eq!(network.endpoints(), Network::default().endpoints());
+        for invalid in [
+            "wss://mirror.test",
+            "https://mirror.test?file",
+            "http://0.0.0.0",
+        ] {
+            network.mirror_url = Some(invalid.into());
+            assert!(
+                network
+                    .validate()
+                    .unwrap_err()
+                    .contains("network.mirror_url")
+            );
+        }
+    }
 
     #[test]
     fn local_endpoints_never_advertise_wildcard_listeners() {

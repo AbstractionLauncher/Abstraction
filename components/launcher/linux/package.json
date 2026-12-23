@@ -1,0 +1,9 @@
+{
+  "name": "abstraction-launcher",
+  "version": "0.1.0-alpha.6",
+  "private": true,
+  "main": "main.cjs",
+  "devDependencies": {
+    "electron": "45.8.2"
+  }
+}

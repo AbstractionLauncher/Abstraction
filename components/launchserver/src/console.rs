@@ -110,31 +110,130 @@ fn write_banner(mut out: impl Write, columns: usize, style: &theme::Theme) -> io
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Command {
+pub enum Command<'a> {
     Help,
     Version,
     Status,
     Reload,
+    Build,
+    Profiles,
+    ProfileInfo(&'a str),
+    InstallClient {
+        minecraft: &'a str,
+        neoforge: Option<&'a str>,
+        id: Option<&'a str>,
+    },
+    SyncProfiles,
+    SyncUpdates,
+    SyncAll,
     Stop,
 }
 
-const COMMANDS: &[(&str, Command, &str)] = &[
+const PROFILE_INFO_USAGE: &str = "profile info <id>";
+const INSTALL_CLIENT_USAGE: &str = "installclient neoforge [mc] <mc>-<neoforge> [id]";
+const COMMANDS: &[(&str, Command<'static>, &str)] = &[
     ("help", Command::Help, "List available commands"),
     ("version", Command::Version, "Show the LaunchServer version"),
     ("status", Command::Status, "Show server status and uptime"),
     ("reload", Command::Reload, "Reload LaunchServer.toml"),
+    (
+        "build",
+        Command::Build,
+        "Publish runtime and build Windows EXE and Linux AppImage",
+    ),
+    ("profiles", Command::Profiles, "List available profiles"),
+    (
+        "syncProfiles",
+        Command::SyncProfiles,
+        "Reload profile settings",
+    ),
+    (
+        "syncUpdates",
+        Command::SyncUpdates,
+        "Rebuild file manifests",
+    ),
+    (
+        "syncAll",
+        Command::SyncAll,
+        "Reload profiles and rebuild file manifests",
+    ),
+    ("applyworkspace", Command::SyncAll, "Alias for syncAll"),
     ("stop", Command::Stop, "Shut down the server gracefully"),
 ];
 
-pub fn parse(line: &str) -> Option<Command> {
-    let line = line.trim();
-    if line.is_empty() {
+fn numeric_version(version: &str, min_parts: usize) -> bool {
+    (min_parts..=3).contains(&version.split('.').count())
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn parse_install_client(mut args: std::str::SplitWhitespace<'_>) -> Option<Command<'_>> {
+    let first_arg = args.next()?;
+    if !first_arg.eq_ignore_ascii_case("neoforge") {
+        let minecraft = args.next()?;
+        return (abstraction_config::valid_profile_id(first_arg)
+            && numeric_version(minecraft, 2)
+            && args.next()?.eq_ignore_ascii_case("neoforge")
+            && args.next().is_none())
+        .then_some(Command::InstallClient {
+            minecraft,
+            neoforge: None,
+            id: Some(first_arg),
+        });
+    }
+    let first = args.next()?;
+    let (minecraft, neoforge) = match first.split_once('-') {
+        Some(pair) => pair,
+        None => {
+            let pair = args.next()?.split_once('-')?;
+            if first != pair.0 {
+                return None;
+            }
+            pair
+        }
+    };
+    let id = args.next();
+    if args.next().is_some()
+        || id.is_some_and(|id| !abstraction_config::valid_profile_id(id))
+        || !numeric_version(minecraft, 2)
+        || !numeric_version(neoforge.strip_suffix("-beta").unwrap_or(neoforge), 3)
+    {
+        return None;
+    }
+    Some(Command::InstallClient {
+        minecraft,
+        neoforge: Some(neoforge),
+        id,
+    })
+}
+
+pub fn parse(line: &str) -> Option<Command<'_>> {
+    let mut args = line.split_whitespace();
+    let name = args.next()?;
+    if name.eq_ignore_ascii_case("installclient") {
+        let command = parse_install_client(args);
+        if command.is_none() {
+            println!("Usage: {INSTALL_CLIENT_USAGE}");
+        }
+        return command;
+    }
+    if name.eq_ignore_ascii_case("profile") {
+        if let (Some(action), Some(id), None) = (args.next(), args.next(), args.next())
+            && action.eq_ignore_ascii_case("info")
+            && abstraction_config::valid_profile_id(id)
+        {
+            return Some(Command::ProfileInfo(id));
+        }
+        println!("Usage: {PROFILE_INFO_USAGE}");
         return None;
     }
 
-    for &(name, command, _) in COMMANDS {
-        if line.eq_ignore_ascii_case(name) {
-            return Some(command);
+    if args.next().is_none() {
+        for &(keyword, command, _) in COMMANDS {
+            if name.eq_ignore_ascii_case(keyword) {
+                return Some(command);
+            }
         }
     }
     println!("Unknown command. Type 'help' for available commands.");
@@ -143,9 +242,18 @@ pub fn parse(line: &str) -> Option<Command> {
 
 pub fn help() {
     let style = theme::stdout();
+    let row = |name: &str, description: &str| {
+        println!("  {}{name:<19}{}{description}", style.accent, style.reset);
+    };
     println!("Available commands");
-    for &(name, _, description) in COMMANDS {
-        println!("  {}{name:<10}{}{description}", style.accent, style.reset);
+    for &(name, command, description) in COMMANDS {
+        row(name, description);
+        if command == Command::Profiles {
+            row(PROFILE_INFO_USAGE, "Show details for one profile");
+            row("installclient", "Install a Minecraft client with NeoForge");
+            println!("    {INSTALL_CLIENT_USAGE}");
+            println!("    installclient <id> <mc> NEOFORGE (use pinned loader version)");
+        }
     }
 }
 
@@ -258,6 +366,104 @@ mod tests {
         assert_eq!(parse("Status\r\n"), Some(Command::Status));
         assert_eq!(parse("reload"), Some(Command::Reload));
         assert_eq!(parse("stop"), Some(Command::Stop));
+    }
+
+    #[test]
+    fn profile_commands_match_help_and_preserve_id_case() {
+        for &(name, command, _) in COMMANDS {
+            assert_eq!(parse(name), Some(command));
+        }
+        let line = PROFILE_INFO_USAGE.replace("<id>", "HiTech");
+        assert_eq!(parse(&line), Some(Command::ProfileInfo("HiTech")));
+        assert_eq!(
+            parse("  PROFILE\tInFo   PvP_1-beta\r\n"),
+            Some(Command::ProfileInfo("PvP_1-beta"))
+        );
+        assert_eq!(parse("PROFILES"), Some(Command::Profiles));
+        assert_eq!(parse("syncPROFILES"), Some(Command::SyncProfiles));
+        assert_eq!(parse("syncupdates"), Some(Command::SyncUpdates));
+        assert_eq!(parse("  SyncAll  "), Some(Command::SyncAll));
+        assert_eq!(parse("  applyWORKSPACE  "), Some(Command::SyncAll));
+        assert_eq!(parse(" BuILD "), Some(Command::Build));
+        assert_eq!(parse("build foo"), None);
+    }
+
+    #[test]
+    fn install_client_accepts_short_and_explicit_versions() {
+        for line in [
+            "installclient neoforge 1.21.1-21.1.268",
+            "installClient NeoForge 1.21.1 1.21.1-21.1.268",
+        ] {
+            for id in [None, Some("NovaAera")] {
+                let input = format!("  {line}\t{}\r\n", id.unwrap_or_default());
+                assert_eq!(
+                    parse(&input),
+                    Some(Command::InstallClient {
+                        minecraft: "1.21.1",
+                        neoforge: Some("21.1.268"),
+                        id,
+                    })
+                );
+            }
+        }
+        assert_eq!(
+            parse("installclient neoforge 1.21-21.0.1-beta"),
+            Some(Command::InstallClient {
+                minecraft: "1.21",
+                neoforge: Some("21.0.1-beta"),
+                id: None,
+            })
+        );
+        assert_eq!(
+            parse("installclient NovaAera 1.21.1 NEOFORGE"),
+            Some(Command::InstallClient {
+                minecraft: "1.21.1",
+                neoforge: None,
+                id: Some("NovaAera"),
+            })
+        );
+    }
+
+    #[test]
+    fn install_client_rejects_bad_versions_and_arguments() {
+        for args in [
+            "",
+            "NovaAera",
+            "forge 1.21.1-21.1.268",
+            "neoforge",
+            "neoforge NovaAera",
+            "neoforge 1.21.1",
+            "neoforge 1.21.1 21.1.268",
+            "neoforge 1.21 1.21.1-21.1.268",
+            "neoforge 1.21.1 1.21.2-21.1.268 NovaAera",
+            "neoforge 1..1-21.1.268",
+            "neoforge 1.21.1-",
+            "neoforge 1.21.1-21.1",
+            "neoforge 1.21.1-21.1.268-../",
+            "neoforge 1.21.1-21.1.268 ../NovaAera",
+            "neoforge 1.21.1-21.1.268 NovaAera extra",
+            "neoforge 1.21.1 1.21.1-21.1.268 NovaAera extra",
+        ] {
+            assert_eq!(parse(&format!("installclient {args}")), None, "{args}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_profile_commands() {
+        for line in [
+            "profile",
+            "profile info",
+            "profile show Survival",
+            "profile info Survival extra",
+            "profile info ../Survival",
+            "profiles Survival",
+            "syncProfiles Survival",
+            "syncUpdates Survival",
+            "syncAll now",
+            "applyworkspace now",
+        ] {
+            assert_eq!(parse(line), None, "{line}");
+        }
     }
 
     #[test]

@@ -1,9 +1,9 @@
 [workspace]
-members = ["common/config", "components/launchserver"]
+members = ["common/config", "components/launchserver", "components/launcher"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.6"
 edition = "2024"
 
 [workspace.dependencies]

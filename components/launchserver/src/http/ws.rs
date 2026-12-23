@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use axum::{
+    Extension,
     extract::{
         State, WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket, close_code},
@@ -12,13 +13,14 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::time::{Instant, timeout};
 
-use super::Status;
+use super::{Status, profile_list};
 
 const MAX_MESSAGE: usize = 8 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) async fn upgrade(
     State(state): State<Status>,
+    Extension(access): Extension<super::auth::Access>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
@@ -44,7 +46,7 @@ pub(super) async fn upgrade(
             let _slot = permit;
             tokio::select! {
                 _ = shutdown.wait_for(|done| *done) => {}
-                _ = serve(&mut socket, &state) => return,
+                _ = serve(&mut socket, &state, access) => return,
             }
             close(&mut socket, close_code::AWAY, "Server stopping").await;
         }))
@@ -67,9 +69,10 @@ fn same_origin(origin: &str, expected: &str) -> bool {
 enum Request {
     Ping,
     Status,
+    Profiles,
 }
 
-async fn serve(socket: &mut WebSocket, state: &Status) {
+async fn serve(socket: &mut WebSocket, state: &Status, access: super::auth::Access) {
     let mut window = Instant::now();
     let mut count = 0;
     loop {
@@ -78,6 +81,9 @@ async fn serve(socket: &mut WebSocket, state: &Status) {
             Ok(_) => return,
             Err(_) => return close(socket, close_code::AWAY, "Idle timeout").await,
         };
+        if !access.valid(state) {
+            return close(socket, close_code::POLICY, "Session expired").await;
+        }
         if window.elapsed() >= Duration::from_secs(1) {
             window = Instant::now();
             count = 0;
@@ -100,6 +106,10 @@ async fn serve(socket: &mut WebSocket, state: &Status) {
         let response = match serde_json::from_str::<Request>(&text) {
             Ok(Request::Ping) => json!({"type": "pong"}),
             Ok(Request::Status) => json!({"type": "status", "data": state.health()}),
+            Ok(Request::Profiles) => {
+                let catalog = state.catalog.borrow().clone();
+                json!({"type": "profiles", "data": profile_list(&catalog)})
+            }
             Err(_) => json!({"type": "error", "code": "invalid_request"}),
         };
         let reply = Message::Text(response.to_string().into());
