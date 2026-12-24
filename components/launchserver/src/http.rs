@@ -4,7 +4,7 @@ use abstraction_config::{ClientProfile, Config};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -90,6 +90,21 @@ async fn health(State(state): State<Status>) -> Json<Health> {
     Json(state.health())
 }
 
+async fn runtime_api() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::HeaderName::from_static("cross-origin-resource-policy"),
+                "same-origin",
+            ),
+        ],
+        include_str!("../../launcher/runtime.js"),
+    )
+}
+
 #[derive(Serialize)]
 struct Profile<'a> {
     id: &'a str,
@@ -141,6 +156,7 @@ pub fn router(status: Status) -> Router {
     Router::new()
         .merge(protected)
         .route("/health", get(health))
+        .route("/api/v1/runtime.js", get(runtime_api))
         .route(
             "/api/v1/auth/login",
             post(auth::login).layer(DefaultBodyLimit::max(4096)),

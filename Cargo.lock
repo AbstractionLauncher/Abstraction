@@ -2,7 +2,7 @@ version = 4
 
 [[package]]
 name = "abstraction-config"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.8"
 dependencies = [
  "http",
  "serde",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "abstraction-launcher"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.8"
 dependencies = [
  "abstraction-config",
  "anyhow",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "launchserver"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.8"
 dependencies = [
  "abstraction-config",
  "anyhow",

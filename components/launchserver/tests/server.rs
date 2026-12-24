@@ -14,6 +14,12 @@ struct Server {
     output: PathBuf,
 }
 
+fn launchserver() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_launchserver")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_launchserver")))
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -23,11 +29,14 @@ impl Drop for Server {
 
 impl Server {
     fn start(dir: &Path, args: &[&str]) -> Self {
+        Self::spawn(dir, Command::new(launchserver()).args(args))
+    }
+
+    fn spawn(dir: &Path, command: &mut Command) -> Self {
         let output = dir.join("test-output.log");
         let file = File::create(&output).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_launchserver"))
+        let child = command
             .current_dir(dir)
-            .args(args)
             .stdin(Stdio::piped())
             .stdout(file.try_clone().unwrap())
             .stderr(file)
@@ -111,6 +120,124 @@ fn init(dir: &Path, addr: SocketAddr) -> String {
     config
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn supervised_update_keeps_http_live_and_exits_after_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("my project");
+    fs::create_dir(&root).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = init(temp.path(), addr);
+    fs::write(root.join("LaunchServer.toml"), config).unwrap();
+    let exe = root.join("launchserver");
+    fs::copy(launchserver(), &exe).unwrap();
+    let python = temp.path().join("python3");
+    fs::write(
+        &python,
+        r#"#!/bin/sh
+set -eu
+test "$#" = 8
+test "$1" = -I
+test "$2" = -c
+test -n "$3"
+test "$5" = "$EXPECTED_VERSION"
+test "$6" = "$PWD/launchserver"
+test "$7" = 127.0.0.1
+test "$8" = "$EXPECTED_PORT"
+case "$4" in
+    supervise)
+        test ! -e logs
+        export ABSTRACTION_SUPERVISED=1
+        exec "$6" ;;
+    check)
+        echo private-diagnostic >&2
+        : > checking
+        while test ! -f resume; do /bin/sleep 0.05; done
+        echo "Update: check complete." ;;
+    update)
+        echo "Update staged."
+        exit 75 ;;
+    *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(python, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(listener);
+    let mut server = Server::spawn(
+        temp.path(),
+        Command::new(exe)
+            .args(["--supervise", "--root", "my project"])
+            .env_remove("ABSTRACTION_SUPERVISED")
+            .env("EXPECTED_VERSION", env!("CARGO_PKG_VERSION"))
+            .env("EXPECTED_PORT", addr.port().to_string())
+            .env("PATH", temp.path()),
+    );
+    server.until("HTTP startup", |_| health(addr).is_some());
+    server.send("update check");
+    server.until("check started", |_| root.join("checking").exists());
+    server.send("reload\nupdate\nupdate check\nsyncProfiles\nsyncUpdates\napplyworkspace\nbuild\ninstallclient neoforge 1.21.1-21.1.268");
+    server.until("conflicting commands rejected", |s| {
+        let logs = s.logs();
+        logs.contains("before reloading configuration")
+            && logs.matches("Workspace busy").count() == 7
+    });
+    assert_eq!(health(addr).unwrap()["status"], "ok");
+    fs::write(root.join("resume"), "").unwrap();
+    server.until("check finished", |s| {
+        s.logs().contains("Update: check complete.")
+    });
+    let mut slow = TcpStream::connect(addr).unwrap();
+    slow.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+        .unwrap();
+    assert!(health(addr).is_some());
+    server.send("update");
+    server.until("supervised exit", |s| s.child.try_wait().unwrap().is_some());
+    assert_eq!(server.child.wait().unwrap().code(), Some(75));
+    let logs = server.logs();
+    assert!(logs.contains("Update staged.") && logs.contains("LaunchServer stopped"));
+    assert!(!logs.contains("private-diagnostic"));
+    assert!(health(addr).is_none());
+}
+
+#[test]
+fn supervisor_rejects_an_unrelated_workspace_before_initialization() {
+    let temp = tempfile::tempdir().unwrap();
+    Server::start(temp.path(), &["--supervise"]).expect_exit(false);
+    assert!(!temp.path().join("LaunchServer.toml").exists());
+    assert!(!temp.path().join("logs").exists());
+}
+
+#[test]
+fn direct_launch_rejects_update_without_stopping_the_server() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    init(dir, addr);
+    drop(listener);
+    let mut server = Server::spawn(
+        dir,
+        Command::new(launchserver())
+            .env_remove("ABSTRACTION_SUPERVISED")
+            .env("PATH", dir),
+    );
+    server.until("HTTP startup", |_| health(addr).is_some());
+    server.send("update");
+    let reason = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "start.sh"
+    } else {
+        "Linux x86_64"
+    };
+    server.until("update rejected", |s| s.logs().contains(reason));
+    assert_eq!(health(addr).unwrap()["status"], "ok");
+    server.send("stop");
+    server.expect_exit(true);
+}
+
 #[test]
 fn failed_build_keeps_unpublished_runtime_private() {
     let temp = tempfile::tempdir().unwrap();
@@ -125,6 +252,19 @@ fn failed_build_keeps_unpublished_runtime_private() {
     let host = format!("Host: {addr}");
     let initial = get(addr, "/app/", &host, 200).unwrap().1;
     assert_ne!(initial, b"private draft");
+    let html = std::str::from_utf8(&initial).unwrap();
+    assert!(html.contains("/api/v1/runtime.js"));
+    assert!(!html.contains("id=\"library\""));
+    let (headers, sdk) = get(addr, "/api/v1/runtime.js", &host, 200).unwrap();
+    assert!(headers.contains("text/javascript"));
+    assert!(headers.contains("same-origin"));
+    assert_eq!(sdk, include_bytes!("../../launcher/runtime.js"));
+    for resource in ["library.html", "library.css", "library.js"] {
+        let path = format!("/app/private/{resource}");
+        let (headers, data) = get(addr, &path, &host, 401).unwrap();
+        assert!(headers.contains("private, no-store"));
+        assert!(data.is_empty());
+    }
     server.send("build");
     server.until("build rejection", |s| {
         s.logs().contains("Build failed: set network.public_url")
@@ -182,6 +322,8 @@ fn console_and_http_share_live_config() {
     server.until("console output", |s| {
         let logs = s.logs().to_lowercase();
         logs.contains("reload")
+            && logs.contains("update check")
+            && logs.contains("update launchserver")
             && logs.contains(env!("CARGO_PKG_VERSION"))
             && logs.contains("uptime")
     });

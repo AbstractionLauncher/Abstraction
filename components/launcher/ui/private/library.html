@@ -1,0 +1,53 @@
+<div id="world" hidden><span>Выбранная сборка</span><strong id="worldName"></strong></div>
+<section id="library">
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="triangle" viewBox="0 0 24 24"><path d="M6 4.8a1 1 0 0 1 1.53-.85l12 7.2a1 1 0 0 1 0 1.7l-12 7.2A1 1 0 0 1 6 19.2Z" fill="currentColor"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></symbol>
+    <symbol id="refreshIcon" viewBox="0 0 24 24"><path d="M20 5v6h-6M4 19v-6h6M5 8a8 8 0 0 1 15 3M4 13a8 8 0 0 0 15 3"/></symbol>
+    <symbol id="exit" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m5-13 5 5-5 5m5-5H9"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  </svg>
+  <div class="account">
+    <svg><use href="#user"/></svg>
+    <strong id="player"></strong>
+    <button id="logout" class="text">Выйти <svg><use href="#exit"/></svg></button>
+  </div>
+  <div class="row"><h1>Мои сборки</h1><button id="refresh" class="icon" aria-label="Обновить список" title="Обновить список"><svg><use href="#refreshIcon"/></svg></button></div>
+  <p id="libraryError" class="error" role="alert"></p>
+  <div id="details" hidden>
+    <select class="control" id="profile" aria-label="Выберите сборку"></select>
+    <p id="description" class="subtitle"></p>
+    <dl>
+      <dt>Minecraft</dt><dd id="version"></dd>
+      <dt>Загрузчик</dt><dd id="loader"></dd>
+      <dt>Java</dt><dd id="java"></dd>
+      <dt>Сервер</dt><dd><span id="address"></span><button class="icon" id="copyAddress" title="Скопировать адрес" aria-label="Скопировать адрес"><svg><use href="#copy"/></svg></button></dd>
+    </dl>
+    <div class="launch">
+      <div id="memorySettings">
+        <div class="row"><label for="memoryRange">Оперативная память</label><output id="memory" for="memoryRange"></output></div>
+        <input type="range" id="memoryRange">
+        <div class="row metrics" id="bounds"><span id="minimum"></span><span id="maximum"></span></div>
+      </div>
+      <div id="progress" hidden>
+        <div class="row"><strong id="stage" role="status"></strong><span id="percent"></span></div>
+        <progress id="bar" aria-labelledby="stage"></progress>
+        <div class="row metrics"><span id="amount"></span><span id="transfer"></span></div>
+        <p id="gameMessage"></p>
+      </div>
+      <div class="actions">
+        <button id="play" class="primary" disabled><svg aria-hidden="true"><use href="#triangle"/></svg><span>Играть</span></button>
+        <button id="files" aria-label="Файлы сборки" title="Файлы сборки"><svg aria-hidden="true"><use href="#folder"/></svg>Файлы</button>
+      </div>
+      <p id="launchNotice" role="status"></p>
+      <p id="clientHint" hidden>Для игры скачайте лаунчер в браузере<br><a href="/downloads/Abstraction.exe" download>Windows</a> · <a href="/downloads/Abstraction.AppImage" download>Linux</a></p>
+    </div>
+  </div>
+  <dialog id="manifest" aria-labelledby="fileTitle">
+    <div class="row"><h2 id="fileTitle">Файлы сборки</h2><button class="icon" id="closeFiles" aria-label="Закрыть"><svg><use href="#close"/></svg></button></div>
+    <p id="summary" class="subtitle" role="status"></p>
+    <input class="control" type="search" id="filter" placeholder="Поиск по пути файла" aria-label="Поиск по пути файла">
+    <div id="rows"></div>
+  </dialog>
+</section>

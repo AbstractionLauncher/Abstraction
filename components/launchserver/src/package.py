@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 MIRROR = "mirror.abstractionlauncher.ru"
-VERSION = "0.1.0-alpha.6"
+TEMPLATE_VERSION = "0.1.0-alpha.6"
 TEMPLATES = {
     "windows-x64-6.bin": (3601920, "77bbc3e1e9b1815db8ba8230c0cc716e6d449576dbbaa49d9b5d766ecd52e3d3"),
     "game-core-linux-x64-6.bin": (4473968, "287068a438ebd6f970a12b031a1201d4901ad9847432d8d29454af613ff5bd4d"),
@@ -51,7 +51,7 @@ def download(name, size, target):
             require(" dev eth0 " in route, "no direct route through eth0")
     with socket.create_connection((ip, 443), 45, (source, 0) if source else None) as raw:
         with ssl.create_default_context().wrap_socket(raw, server_hostname=MIRROR) as conn:
-            path = f"/{VERSION}/templates/{name}"
+            path = f"/{TEMPLATE_VERSION}/templates/{name}"
             conn.sendall(f"GET {path} HTTP/1.1\r\nHost: {MIRROR}\r\nConnection: close\r\n\r\n".encode())
             with http.client.HTTPResponse(conn) as response:
                 response.begin()

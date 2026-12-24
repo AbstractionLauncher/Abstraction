@@ -6,6 +6,8 @@ use std::path::Path;
 use std::thread;
 use tokio::sync::mpsc;
 
+use crate::update;
+
 mod theme;
 
 const LOGO: [&str; 5] = [
@@ -115,6 +117,7 @@ pub enum Command<'a> {
     Version,
     Status,
     Reload,
+    Update(update::Action),
     Build,
     Profiles,
     ProfileInfo(&'a str),
@@ -136,6 +139,16 @@ const COMMANDS: &[(&str, Command<'static>, &str)] = &[
     ("version", Command::Version, "Show the LaunchServer version"),
     ("status", Command::Status, "Show server status and uptime"),
     ("reload", Command::Reload, "Reload LaunchServer.toml"),
+    (
+        "update check",
+        Command::Update(update::Action::Check),
+        "Check for a newer LaunchServer release",
+    ),
+    (
+        "update",
+        Command::Update(update::Action::Install),
+        "Update LaunchServer and restart if needed",
+    ),
     (
         "build",
         Command::Build,
@@ -227,6 +240,18 @@ pub fn parse(line: &str) -> Option<Command<'_>> {
         }
         println!("Usage: {PROFILE_INFO_USAGE}");
         return None;
+    }
+    if name.eq_ignore_ascii_case("update") {
+        return match args.next() {
+            None => Some(Command::Update(update::Action::Install)),
+            Some(action) if action.eq_ignore_ascii_case("check") && args.next().is_none() => {
+                Some(Command::Update(update::Action::Check))
+            }
+            _ => {
+                println!("Usage: update [check]");
+                None
+            }
+        };
     }
 
     if args.next().is_none() {
@@ -366,6 +391,26 @@ mod tests {
         assert_eq!(parse("Status\r\n"), Some(Command::Status));
         assert_eq!(parse("reload"), Some(Command::Reload));
         assert_eq!(parse("stop"), Some(Command::Stop));
+    }
+
+    #[test]
+    fn update_accepts_only_an_optional_check() {
+        assert_eq!(
+            parse("  UpDaTe \r\n"),
+            Some(Command::Update(update::Action::Install))
+        );
+        assert_eq!(
+            parse("  UPDATE\tcHeCk  "),
+            Some(Command::Update(update::Action::Check))
+        );
+        for line in [
+            "update now",
+            "update check 1",
+            "update force",
+            "updatecheck",
+        ] {
+            assert_eq!(parse(line), None, "{line}");
+        }
     }
 
     #[test]

@@ -52,17 +52,23 @@ pub fn init(root: &Path) -> Result<()> {
 #[cfg(target_os = "linux")]
 pub fn upgrade_stock_runtime(root: &Path) -> Result<()> {
     const STOCK_ALPHA_5: &str = "a1578ca8f3cbcd5ef6a083be7101af750b6e6206b3ecbbf712858fa75d4d3034";
+    const STOCK_ALPHA_6: &str = "b917ea707621fd3f2e94585d7eb1b9e4918f9e26f711ca1371d4ed86a25d62e6";
     let dir = root.join("runtime");
-    if let Ok(old) = crate::runtime::Runtime::load(&dir)
-        && old.revision == STOCK_ALPHA_5
-        && fs::read_dir(&dir)?.count() == 7
-    {
+    if is_stock_runtime(&dir, &[STOCK_ALPHA_5, STOCK_ALPHA_6])? {
         let next = tempfile::tempdir_in(root)?;
         seed_runtime(next.path())?;
         crate::builder::exchange(next.path(), &dir)?;
         println!("Updated stock runtime. Run build to publish the new launcher.");
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_stock_runtime(dir: &Path, revisions: &[&str]) -> Result<bool> {
+    let Ok(runtime) = crate::runtime::Runtime::load(dir) else {
+        return Ok(false);
+    };
+    Ok(revisions.contains(&runtime.revision.as_str()) && fs::read_dir(dir)?.count() == 7)
 }
 
 pub(crate) fn seed_runtime(dir: &Path) -> Result<()> {
@@ -90,7 +96,21 @@ resizable = true
         ),
         ("mark.svg", include_bytes!("../../launcher/ui/mark.svg")),
         ("icon.png", include_bytes!("../../launcher/ui/icon.png")),
+        (
+            "private/library.js",
+            include_bytes!("../../launcher/ui/private/library.js"),
+        ),
+        (
+            "private/library.html",
+            include_bytes!("../../launcher/ui/private/library.html"),
+        ),
+        (
+            "private/library.css",
+            include_bytes!("../../launcher/ui/private/library.css"),
+        ),
     ];
+    let private = dir.join("private");
+    fs::create_dir(&private).with_context(|| format!("cannot create {}", private.display()))?;
     for (name, data) in DEFAULTS {
         let path = dir.join(name);
         fs::File::create_new(&path)
@@ -134,12 +154,36 @@ mod tests {
         assert_eq!((window.width, window.height), (1120, 700));
         assert_eq!((window.min_width, window.min_height), (900, 570));
         assert!(window.resizable);
+        for name in ["library.js", "library.html", "library.css"] {
+            assert!(runtime.join("private").join(name).is_file(), "{name}");
+        }
 
         fs::write(runtime.join("index.html"), "custom")?;
         fs::remove_file(runtime.join("app.css"))?;
+        fs::remove_dir_all(runtime.join("private"))?;
         init(dir.path())?;
         assert_eq!(fs::read_to_string(runtime.join("index.html"))?, "custom");
         assert!(!runtime.join("app.css").exists());
+        assert!(!runtime.join("private").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn stock_upgrade_rejects_custom_files_and_empty_directories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runtime = dir.path();
+        seed_runtime(runtime)?;
+        fs::remove_dir_all(runtime.join("private"))?;
+        let revision = crate::runtime::Runtime::load(runtime)?.revision;
+        let revisions = ["other", revision.as_str()];
+        assert!(is_stock_runtime(runtime, &revisions)?);
+
+        let custom = runtime.join("custom");
+        fs::create_dir(&custom)?;
+        assert!(!is_stock_runtime(runtime, &revisions)?);
+        fs::remove_dir(custom)?;
+        fs::write(runtime.join("index.html"), "custom")?;
+        assert!(!is_stock_runtime(runtime, &revisions)?);
         Ok(())
     }
 

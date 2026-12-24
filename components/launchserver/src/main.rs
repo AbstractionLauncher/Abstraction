@@ -6,10 +6,12 @@ mod http;
 mod logging;
 mod minecraft;
 mod runtime;
+mod update;
 mod workspace;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,11 +40,16 @@ struct Args {
         help = "Prepare directories and validate the configuration, then exit"
     )]
     init: bool,
+
+    #[arg(long, hide = true)]
+    supervise: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let args = Args::parse();
+    if args.supervise && !args.init {
+        return update::supervise(&args.root);
+    }
     workspace::init(&args.root)?;
     let path = args.root.join("LaunchServer.toml");
     let config = abstraction_config::load_or_create(&path)?;
@@ -50,18 +57,19 @@ async fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         workspace::upgrade_stock_runtime(&args.root)?;
         console::initialized(&args.root)?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let log = logging::init(&args.root, &config.logging.level)?;
-    let result = run(&path, config, &log).await;
+    let result = run(&path, config, &log);
     if let Err(error) = &result {
         tracing::error!(%error, "LaunchServer stopped unexpectedly");
     }
     result
 }
 
-async fn run(path: &Path, config: Config, log: &logging::Logging) -> Result<()> {
+#[tokio::main]
+async fn run(path: &Path, config: Config, log: &logging::Logging) -> Result<ExitCode> {
     let root = path
         .parent()
         .context("missing workspace root")?
@@ -70,13 +78,14 @@ async fn run(path: &Path, config: Config, log: &logging::Logging) -> Result<()> 
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("cannot listen on {address}"))?;
+    let address = listener.local_addr()?;
     let catalog = Catalog::default().build(&root, SyncMode::All)?;
     let launcher = builder::Release::load(&root)?;
     let status = http::Status::new(config, catalog, launcher);
     let mut tasks = JoinSet::<Result<Completed>>::new();
     let mut apply_after_install = false;
     let mut installing = false;
-    let mut building = false;
+    let mut reload_blocked = false;
     let (interactive, mut input) = console::input().context("cannot start console")?;
     let mut stopped = status.shutdown.subscribe();
     let server = axum::serve(
@@ -94,18 +103,26 @@ async fn run(path: &Path, config: Config, log: &logging::Logging) -> Result<()> 
     tracing::info!(name: logging::STARTED, version = VERSION, %address, "Abstraction LaunchServer started");
     console::startup(&status.config.borrow()).context("cannot print startup summary")?;
     console::prompt(interactive);
-    loop {
+    let exit = loop {
         tokio::select! {
-            result = &mut server => return result.context("HTTP server exited"),
+            biased;
+            result = &mut server => return result.context("HTTP server exited").map(|()| ExitCode::SUCCESS),
             result = &mut signal => {
                 result.context("cannot listen for shutdown signals")?;
-                break;
+                break ExitCode::SUCCESS;
             }
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 let apply = std::mem::take(&mut apply_after_install);
                 installing = false;
-                building = false;
+                reload_blocked = false;
                 match result.context("workspace task interrupted").and_then(|r| r) {
+                    Ok(Completed::Updated(Ok(report))) => {
+                        println!("{}", report.message);
+                        if report.staged {
+                            break ExitCode::from(update::RESTART);
+                        }
+                    }
+                    Ok(Completed::Updated(Err(error))) => println!("{error}"),
                     Ok(Completed::Built(Ok(release))) => {
                         let revision = release.runtime.revision[..12].to_owned();
                         status.launcher.send_replace(Arc::new(release));
@@ -155,14 +172,22 @@ async fn run(path: &Path, config: Config, log: &logging::Logging) -> Result<()> 
                         apply_after_install = true;
                         println!("Workspace sync queued after installclient.");
                     }
-                    Some(Command::Reload) if building => {
-                        println!("Wait for the launcher build before reloading configuration.");
+                    Some(Command::Reload) if reload_blocked => {
+                        println!("Wait for the current operation before reloading configuration.");
                     }
-                    Some(Command::SyncAll | Command::SyncProfiles | Command::SyncUpdates | Command::InstallClient{..} | Command::Build) if !tasks.is_empty() => {
+                    Some(Command::SyncAll | Command::SyncProfiles | Command::SyncUpdates |
+                        Command::InstallClient{..} | Command::Build | Command::Update(_)) if !tasks.is_empty() => {
                         println!("Workspace busy. Wait for the current operation to finish.");
                     }
+                    Some(Command::Update(action)) => {
+                        reload_blocked = true;
+                        let root = root.clone();
+                        tasks.spawn(async move {
+                            Ok(Completed::Updated(update::run(&root, address, action).await))
+                        });
+                    }
                     Some(Command::Build) => {
-                        building = true;
+                        reload_blocked = true;
                         let root = root.clone();
                         let public_url = status.config.borrow().network.public_url.clone();
                         println!("Building Windows x64 and Linux x64 launchers...");
@@ -193,29 +218,35 @@ async fn run(path: &Path, config: Config, log: &logging::Logging) -> Result<()> 
                             println!("Reload failed: {error:#}");
                         }
                     },
-                    Some(Command::Stop) => break,
+                    Some(Command::Stop) => break ExitCode::SUCCESS,
                     None => {}
                 }
                 console::prompt(interactive);
             }
         }
-    }
+    };
 
     tracing::info!("Stopping LaunchServer");
     tasks.abort_all();
     status.shutdown.send_replace(true);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), async {
         server.await?;
         status.shutdown.closed().await;
         std::io::Result::Ok(())
     })
-    .await
-    .context("HTTP shutdown timed out")??;
+    .await;
+    match shutdown {
+        Err(_) if exit == ExitCode::from(update::RESTART) => {
+            tracing::warn!("HTTP shutdown timed out, continuing with the staged update");
+        }
+        result => result.context("HTTP shutdown timed out")??,
+    }
     tracing::info!("LaunchServer stopped");
-    Ok(())
+    Ok(exit)
 }
 
 enum Completed {
+    Updated(Result<update::Report>),
     Built(Result<builder::Release>),
     Installed(String),
     Published(Catalog),

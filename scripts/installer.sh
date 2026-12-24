@@ -30,7 +30,7 @@ ensure_dependencies() (
         need_java=no
     fi
     if [ -f /etc/debian_version ]; then
-        set -- python3 ca-certificates squashfs-tools "$@"
+        set -- python3 ca-certificates squashfs-tools openssl "$@"
         for package do
             shift
             if [ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || :)" != 'install ok installed' ]; then
@@ -62,6 +62,10 @@ ensure_dependencies() (
     fi
     if [ "$need_java" = yes ]; then
         echo 'Warning: installclient for NeoForge requires Java 21+ on PATH. Other profiles are unaffected.' >&2
+    fi
+    if ! openssl version 2>/dev/null | grep -Eq '^OpenSSL ([3-9]|[1-9][0-9]+)\.'; then
+        echo 'LaunchServer updates require OpenSSL 3 or newer.' >&2
+        exit 1
     fi
     if ! command -v mksquashfs >/dev/null 2>&1; then
         echo 'The build command requires squashfs-tools (mksquashfs).' >&2
@@ -95,6 +99,10 @@ install_server() {
         exit 1
     fi
 
+    if [ -L .abstraction-update ] || [ -e .abstraction-update/pending ]; then
+        echo 'Unresolved LaunchServer update. Check your installation and start the previous server first.' >&2
+        exit 1
+    fi
     tmp=$(mktemp ./.launchserver.XXXXXXXX)
     trap 'rm -f "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
@@ -107,15 +115,22 @@ install_server() {
     chmod 700 "$tmp"
     "$tmp" --init
     mv -fT "$tmp" ./launchserver
-    if [ ! -e start.sh ]; then
-        cat > start.sh <<'START'
+    if [ ! -e start.sh ] || { [ -f start.sh ] && printf '%s  start.sh\n' '10e8f4b314522e86f9ad3100a9bf4e9298c7d2bb20709b52f57b6171d63451e8' | sha256sum --check --status; }; then
+        tmp=$(mktemp ./.start.XXXXXXXX)
+        cat > "$tmp" <<'START'
 #!/bin/sh
 set -eu
 unset CDPATH
 cd -- "$(dirname "$0")"
-exec ./launchserver "$@"
+if [ -f .abstraction-update/pending ]; then
+    exec ./.abstraction-update/previous --supervise "$@"
+fi
+exec ./launchserver --supervise "$@"
 START
-        chmod 700 start.sh
+        chmod 700 "$tmp"
+        mv -fT "$tmp" ./start.sh
+    elif ! grep -Fq -- '--supervise' start.sh; then
+        print_step 'Kept custom start.sh. Use ./launchserver --supervise to enable updates.'
     fi
     print_step "Installed in $PWD"
     print_step 'Start with ./start.sh from that directory.'

@@ -1,10 +1,10 @@
 use axum::{
     extract::{Path, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 
-use super::Status;
+use super::{Status, auth};
 use crate::runtime::Runtime;
 
 const CSP: &str = concat!(
@@ -34,8 +34,35 @@ pub(super) async fn index(State(state): State<Status>) -> Response {
     content(&state.launcher.borrow().runtime, "index.html")
 }
 
-pub(super) async fn asset(State(state): State<Status>, Path(name): Path<String>) -> Response {
-    content(&state.launcher.borrow().runtime, &name)
+pub(super) async fn asset(
+    State(state): State<Status>,
+    Path(name): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let private = name
+        .split_once('/')
+        .is_some_and(|(dir, _)| dir.eq_ignore_ascii_case("private"));
+    if !private {
+        return content(&state.launcher.borrow().runtime, &name);
+    }
+    let response = if uri.path().starts_with("/app/private/") && auth::ui_access(&state, &headers) {
+        content(&state.launcher.borrow().runtime, &name)
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
+    };
+    (
+        [
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::CONTENT_SECURITY_POLICY, CSP),
+            (
+                header::HeaderName::from_static("cross-origin-resource-policy"),
+                "same-origin",
+            ),
+        ],
+        response,
+    )
+        .into_response()
 }
 
 #[cfg(test)]

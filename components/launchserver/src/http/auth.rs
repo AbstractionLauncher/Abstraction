@@ -22,6 +22,7 @@ use super::Status;
 use crate::accounts;
 
 type Ticket = [u8; 32];
+const UI_COOKIE: &str = "__Secure-abstraction-ui";
 
 #[derive(Default)]
 struct Attempts {
@@ -83,7 +84,7 @@ impl Sessions {
         if tickets.len() >= 8192 {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        tickets.insert(digest(&token), (expires, login.to_owned()));
+        tickets.insert(digest(&ui_token(&token)), (expires, login.to_owned()));
         Ok(token)
     }
 
@@ -104,17 +105,52 @@ fn digest(token: &str) -> Ticket {
     Sha256::digest(token.as_bytes()).into()
 }
 
+fn ui_token(bearer: &str) -> String {
+    format!("{:x}", Sha256::digest(bearer.as_bytes()))
+}
+
+fn ui_cookie(value: &str, lifetime: u64) -> String {
+    format!(
+        "{UI_COOKIE}={value}; Path=/app/private/; Max-Age={lifetime}; HttpOnly; Secure; SameSite=Strict"
+    )
+}
+
+fn valid_format(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn ticket(headers: &HeaderMap) -> Option<Ticket> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
-    if values.next().is_some()
-        || !scheme.eq_ignore_ascii_case("bearer")
-        || token.len() != 64
-        || !token.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if values.next().is_some() || !scheme.eq_ignore_ascii_case("bearer") || !valid_format(token) {
         return None;
     }
-    Some(digest(token))
+    Some(digest(&ui_token(token)))
+}
+
+fn ui_ticket(headers: &HeaderMap) -> Option<Ticket> {
+    let mut token = None;
+    for header in headers.get_all(header::COOKIE) {
+        for pair in header.to_str().ok()?.split(';') {
+            let (name, value) = pair.trim().split_once('=')?;
+            if name.trim() == UI_COOKIE {
+                if token.is_some() || !valid_format(value) {
+                    return None;
+                }
+                token = Some(value);
+            }
+        }
+    }
+    token.map(digest)
+}
+
+pub(super) fn ui_access(state: &Status, headers: &HeaderMap) -> bool {
+    state.config.borrow().auth.is_some()
+        && headers
+            .get_all("sec-fetch-site")
+            .iter()
+            .all(|site| site == "same-origin")
+        && ui_ticket(headers).is_some_and(|key| state.sessions.valid(&key))
 }
 
 #[derive(Clone, Copy)]
@@ -224,10 +260,13 @@ pub(super) async fn login(
     if current.auth.as_ref() != Some(&config) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let lifetime = u64::from(config.session_minutes) * 60;
+    start_session(&state, &verified, u64::from(config.session_minutes) * 60)
+}
+
+fn start_session(state: &Status, verified: &str, lifetime: u64) -> Result<Response, StatusCode> {
     let token = state
         .sessions
-        .issue(Instant::now() + Duration::from_secs(lifetime), &verified)?;
+        .issue(Instant::now() + Duration::from_secs(lifetime), verified)?;
     state
         .sessions
         .attempts
@@ -237,6 +276,7 @@ pub(super) async fn login(
         .remove(&verified.to_lowercase());
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
+        [(header::SET_COOKIE, ui_cookie(&ui_token(&token), lifetime))],
         Json(json!({
             "login":verified, "token":token, "expires_in":lifetime
         })),
@@ -257,16 +297,169 @@ pub(super) async fn me(
     Ok(Json(json!({"login": login})))
 }
 
-pub(super) async fn logout(State(state): State<Status>, headers: HeaderMap) -> StatusCode {
+pub(super) async fn logout(State(state): State<Status>, headers: HeaderMap) -> Response {
     if let Some(key) = ticket(&headers) {
         state.sessions.tickets.lock().unwrap().remove(&key);
     }
-    StatusCode::NO_CONTENT
+    (
+        StatusCode::NO_CONTENT,
+        [(header::CACHE_CONTROL, "no-store")],
+        [(header::SET_COOKIE, ui_cookie("", 0))],
+    )
+        .into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{builder::Release, catalog::Catalog};
+    use abstraction_config::{Auth, Config};
+    use axum::{ServiceExt, body::Body, http::request::Builder};
+
+    fn configured_server() -> anyhow::Result<Status> {
+        let dir = tempfile::tempdir()?;
+        crate::workspace::init(dir.path())?;
+        let config = Config {
+            auth: Some(Auth {
+                host: "localhost".into(),
+                port: 5432,
+                database: "accounts".into(),
+                user: "reader".into(),
+                password: "unused".into(),
+                schema: "public".into(),
+                table: "players".into(),
+                login_column: "username".into(),
+                password_column: "password".into(),
+                hash: "bcrypt".into(),
+                session_minutes: 5,
+            }),
+            ..Config::default()
+        };
+        Ok(Status::new(
+            config,
+            Catalog::default(),
+            Release::load(dir.path())?,
+        ))
+    }
+
+    async fn send(
+        mut app: impl ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        request: Builder,
+    ) -> Response {
+        app.call(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn private_cookie_is_scoped_and_revoked_on_logout() -> anyhow::Result<()> {
+        let state = configured_server()?;
+        let app = crate::http::router(state.clone());
+        let fetch = |request| send(app.clone(), request);
+        let login = start_session(&state, "Alice", 300).unwrap();
+        let cookie = login.headers()[header::SET_COOKIE].to_str()?.to_owned();
+        let body = axum::body::to_bytes(login.into_body(), 1024).await?;
+        let json: serde_json::Value = serde_json::from_slice(&body)?;
+        let bearer = json["token"].as_str().unwrap();
+        assert_eq!(json["login"], "Alice");
+        assert_eq!(json["expires_in"], 300);
+        assert!(!cookie.contains(bearer));
+        let (cookie, flags) = cookie.split_once(';').unwrap();
+        assert_eq!(
+            flags,
+            " Path=/app/private/; Max-Age=300; HttpOnly; Secure; SameSite=Strict"
+        );
+        let value = cookie.strip_prefix(&format!("{UI_COOKIE}=")).unwrap();
+        let authorization = format!("Bearer {bearer}");
+        let path = "/app/private/library.js";
+        let private = || Request::get(path).header(header::COOKIE, cookie);
+        let me = "/api/v1/auth/me";
+        let api = || Request::get(me).header(header::AUTHORIZATION, &authorization);
+        assert_eq!(fetch(api()).await.status(), StatusCode::OK);
+        for ext in ["js", "html", "css"] {
+            let path = format!("/app/private/library.{ext}");
+            let request =
+                Request::get(&path).header(header::COOKIE, format!("theme=dark; {cookie}"));
+            let response = fetch(request.header("sec-fetch-site", "same-origin")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let headers = response.headers();
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+            assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+            assert!(headers.contains_key(header::CONTENT_SECURITY_POLICY));
+            assert_eq!(
+                fetch(Request::get(path)).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        for request in [
+            Request::get(path).header(header::AUTHORIZATION, &authorization),
+            Request::get(path).header(header::COOKIE, format!("{UI_COOKIE}={bearer}")),
+            Request::get(path).header(header::COOKIE, format!("{cookie}; {cookie}")),
+            private().header(header::COOKIE, cookie),
+            private().header("sec-fetch-site", "same-site"),
+            Request::get("/app/PrIvAtE/library.js"),
+            Request::get("/app/%70rivate/library.js"),
+            Request::get("/app/private%2flibrary.js"),
+            Request::get(me).header(header::COOKIE, cookie),
+            Request::get(me).header(header::AUTHORIZATION, format!("Bearer {value}")),
+        ] {
+            assert_eq!(fetch(request).await.status(), StatusCode::UNAUTHORIZED);
+        }
+        for path in [
+            "/downloads/private/library.js",
+            "/downloads/runtime%2fprivate%2flibrary.js",
+        ] {
+            assert_eq!(
+                fetch(Request::get(path)).await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let logout =
+            Request::post("/api/v1/auth/logout").header(header::AUTHORIZATION, &authorization);
+        let response = fetch(logout).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.headers()[header::SET_COOKIE], ui_cookie("", 0));
+        assert_eq!(fetch(api()).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(fetch(private()).await.status(), StatusCode::UNAUTHORIZED);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_cookie_expires_and_is_invalidated_on_reload() -> anyhow::Result<()> {
+        let state = configured_server()?;
+        let app = crate::http::router(state.clone());
+        let fetch = |request| send(app.clone(), request);
+        let private = || Request::get("/app/private/library.js");
+        let session = |seconds| {
+            let expires = Instant::now() + Duration::from_secs(seconds);
+            let token = state.sessions.issue(expires, "Alice").unwrap();
+            private().header(header::COOKIE, format!("{UI_COOKIE}={}", ui_token(&token)))
+        };
+        assert_eq!(fetch(session(0)).await.status(), StatusCode::UNAUTHORIZED);
+        let before_reload = session(300);
+        let mut config = state.config.borrow().clone();
+        config.auth.as_mut().unwrap().session_minutes = 1;
+        state.replace_config(config.clone());
+        assert_eq!(
+            fetch(before_reload).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let before_anonymous = session(60);
+        config.auth = None;
+        config.network.allow_anonymous = true;
+        state.replace_config(config);
+        for request in [before_anonymous, private()] {
+            let response = fetch(request).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+        }
+        assert_eq!(fetch(Request::get("/app/")).await.status(), StatusCode::OK);
+        Ok(())
+    }
+
     #[test]
     fn rejects_expired_ambiguous_and_revoked_bearers() {
         let sessions = Sessions::default();
@@ -280,9 +473,9 @@ mod tests {
         headers.append(header::AUTHORIZATION, value);
         assert!(ticket(&headers).is_none());
         let expired = sessions.issue(Instant::now(), "Alice").unwrap();
-        assert!(!sessions.valid(&digest(&expired)));
+        assert!(!sessions.valid(&digest(&ui_token(&expired))));
         sessions.invalidate();
-        assert!(!sessions.valid(&digest(&token)));
+        assert!(!sessions.valid(&digest(&ui_token(&token))));
     }
 
     #[test]
